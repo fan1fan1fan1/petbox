@@ -407,11 +407,10 @@ class FloatingPetWidget(QWidget):
                 center_x = pos.x() + self.width() // 2
                 dx = cursor_x - center_x
                 if abs(dx) <= FOLLOW_NEAR_PX:
-                    # 够近了，停下待机
+                    # 够近了，停下待机（保持 tick 运行，鼠标移走后能立刻追）
                     if self._walk_dir != 0:
                         self._walk_dir = 0
                         self._animator.play("idle")
-                        self._tick.stop()
                 else:
                     new_dir = 1 if dx > 0 else -1
                     if self._walk_dir != new_dir:
@@ -566,10 +565,12 @@ class FloatingPetWidget(QWidget):
     # ---------- 跟随鼠标 ----------
 
     def set_follow_mouse(self, on: bool):
-        """开启/关闭跟随鼠标模式。"""
-        self._follow_mouse = bool(on)
-        self.follow_mouse_changed.emit(self._follow_mouse)
-        if self._follow_mouse:
+        """开启/关闭跟随鼠标模式（纯状态设置，不发信号，避免递归崩溃）。"""
+        on = bool(on)
+        if self._follow_mouse == on:
+            return
+        self._follow_mouse = on
+        if on:
             # 如果正停靠边缘，先脱离
             if self._dock_side != 0:
                 self._undock()
@@ -658,7 +659,9 @@ class FloatingPetWidget(QWidget):
         elif chosen == act_top:
             self.topmost_changed.emit(not bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
         elif chosen == act_follow:
-            self.set_follow_mouse(not self._follow_mouse)
+            new_val = not self._follow_mouse
+            self.set_follow_mouse(new_val)
+            self.follow_mouse_changed.emit(new_val)
         elif chosen == act_reset:
             self.reset_position_requested.emit()
         elif chosen == act_hide:

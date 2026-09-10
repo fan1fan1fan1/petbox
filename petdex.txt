@@ -1,0 +1,11 @@
+命令框：$ npx petdex install boba
+ $ = 终端命令提示符
+ npx petdex install = 下载指令
+ boba = 这个宠物的唯一短名称（slug）
+右边复制按钮：一键复制这行命令。
+
+1.前置有node.js
+
+2.powershell 
+cd 一个目标目录
+输入 npx petdex install 宠物名
