@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.spec
+
+# PyInstaller 构建产物
+build/
+dist/
+
+# 配置文件（运行时生成，不含敏感信息但每人不同）
+config/
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
