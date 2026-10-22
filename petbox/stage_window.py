@@ -11,10 +11,12 @@
 """
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu,
+from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
+                                QMainWindow, QMenu, QPushButton, QSizePolicy,
                                 QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from .animator import SpriteAnimator
+from .config import PET_SPEED_OPTIONS
 from .floating_pet import (IDLE_MAX_GAP, IDLE_MIN_GAP, IDLE_WAIT_S,
                             SCALE_OPTIONS)
 from .pet_loader import PetAssets
@@ -70,10 +72,15 @@ class StageWindow(QMainWindow):
     mode_switch_requested = None   # 由 App 注入回调
     selector_requested = None
     scale_changed = None
+    speed_changed = None           # (group, value) 右键菜单改速度
     close_to_tray_requested = None
+    settings_requested = None      # 打开设置中心
+    rotation_toggle_requested = None  # 右键菜单「所有宠物轮播」开关
+    bubble_input_requested = None  # 手动短句气泡
 
     def __init__(self, assets: PetAssets, bg_path: str, scale: float = 1.0, speed: float = 1.0):
         super().__init__()
+        self._rotation_on = False   # 轮播开关状态（App 同步进来）
         self.setWindowTitle("PetBox")
         self.setMinimumSize(860, 500)
         self.resize(1080, 640)
@@ -111,6 +118,8 @@ class StageWindow(QMainWindow):
         self._idle_s = 0.0          # 闲置秒数
         self._idle_level = 0        # 0 正常 / 1 正在播放闲置动作
         self._next_idle_gap = IDLE_WAIT_S
+        self._move_speed = 1.0      # 移动速度倍率（物理步长）
+        self._cur_speeds = {"idle": 1.0, "blink": 1.0, "move": 1.0}  # 供菜单打勾
 
         self._animator = SpriteAnimator(self)
         self._animator.set_assets(assets)
@@ -194,8 +203,35 @@ class StageWindow(QMainWindow):
     def set_speed(self, speed: float):
         self._animator.set_speed(speed)
 
+    def set_pet_speeds(self, speeds: dict):
+        """应用单只宠物的独立速度倍率（待机动/眨眼表情/移动）。"""
+        idle = float(speeds.get("idle", 1.0))
+        blink = float(speeds.get("blink", 1.0))
+        move = float(speeds.get("move", 1.0))
+        self._animator.set_group_speeds(idle=idle, blink=blink, move=move)
+        self._move_speed = max(0.3, min(3.0, move))
+        self._cur_speeds = {"idle": idle, "blink": blink, "move": move}
+
     def assets(self) -> PetAssets:
         return self._assets
+
+    # ---------- 背景切换 ----------
+
+    def set_background_path(self, path: str):
+        """更换软件模式背景（设置界面选择后立即生效）。"""
+        if path == self._bg_path:
+            return
+        self._bg_path = path
+        self._load_background()
+        self._canvas.update()
+
+    # ---------- 气泡锚点 ----------
+
+    def head_anchor_global(self) -> QPoint:
+        """宠物头顶在屏幕上的全局坐标（气泡尾巴尖对准这里）。"""
+        rect = self.pet_rect()
+        local = QPoint(rect.center().x(), rect.top() + 8)
+        return self._canvas.mapToGlobal(local)
 
     # ---------- 右侧面板 ----------
 
@@ -228,48 +264,76 @@ class StageWindow(QMainWindow):
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(10)
 
-        # 宠物名字
-        self._lbl_pet_name = QLabel(self._assets.display_name, panel)
+        # ---- 分组 1：名称与状态（偏好设置里可整体隐藏）----
+        self.grp_info = QWidget(panel)
+        gi = QVBoxLayout(self.grp_info)
+        gi.setContentsMargins(0, 0, 0, 0)
+        gi.setSpacing(6)
+
+        self._lbl_pet_name = QLabel(self._assets.display_name, self.grp_info)
         self._lbl_pet_name.setStyleSheet(
             f"font-size:20px;font-weight:800;color:{theme.BROWN};")
         self._lbl_pet_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self._lbl_pet_name)
+        gi.addWidget(self._lbl_pet_name)
 
-        # 当前状态
-        self._lbl_state = QLabel("待机中", panel)
+        self._lbl_state = QLabel("待机中", self.grp_info)
         self._lbl_state.setStyleSheet(
             f"font-size:13px;color:{theme.BROWN_MED};")
         self._lbl_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self._lbl_state)
+        gi.addWidget(self._lbl_state)
 
-        lay.addSpacing(6)
-        sep = QLabel("", panel)
+        sep = QLabel("", self.grp_info)
         sep.setFixedHeight(2)
         sep.setStyleSheet(f"background:{theme.CREAM_LIGHT};border-radius:1px;")
-        lay.addWidget(sep)
-        lay.addSpacing(6)
+        gi.addWidget(sep)
+        lay.addWidget(self.grp_info)
 
-        # 快捷动作按钮
-        lay.addWidget(self._make_action_button("挥挥手", "wave", panel))
-        lay.addWidget(self._make_action_button("跳一下", "jump", panel))
-        lay.addWidget(self._make_action_button("走两步", "walk_right", panel))
+        # ---- 分组 2：快捷动作 ----
+        self.grp_actions = QWidget(panel)
+        ga = QVBoxLayout(self.grp_actions)
+        ga.setContentsMargins(0, 0, 0, 0)
+        ga.setSpacing(10)
+        ga.addWidget(self._make_action_button("挥挥手", "wave", self.grp_actions))
+        ga.addWidget(self._make_action_button("跳一下", "jump", self.grp_actions))
+        ga.addWidget(self._make_action_button("走两步", "walk_right", self.grp_actions))
+        lay.addWidget(self.grp_actions)
 
         lay.addStretch(1)
 
-        # 快捷键提示
-        tip = QLabel(
-            "快捷键\n"
-            "WASD / 方向键  移动\n"
-            "Shift  快跑\n"
-            "双击宠物  跳跃\n"
-            "单击宠物  挥手\n"
-            "Ctrl+Alt+P  切换模式",
-            panel)
-        tip.setStyleSheet(
-            f"font-size:11px;color:{theme.BROWN_MED};"
-            "line-height:1.6;")
-        tip.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        lay.addWidget(tip)
+        # ---- 分组 4：快捷键提示 ----
+        self.grp_tips = QWidget(panel)
+        gt = QVBoxLayout(self.grp_tips)
+        gt.setContentsMargins(0, 0, 0, 0)
+        gt.setSpacing(6)
+
+        title = QLabel("快捷键", self.grp_tips)
+        title.setStyleSheet(
+            f"font-size:12px;font-weight:800;color:{theme.BROWN};")
+        gt.addWidget(title)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(0, 0)
+        grid.setColumnStretch(1, 1)
+        rows = [
+            ("移动", "WASD / 方向键"),
+            ("滑行", "Shift"),
+            ("挥手", "点头部"),
+            ("跳跃", "点身体 / 双击"),
+            ("走路", "点脚部"),
+        ]
+        for i, (key, desc) in enumerate(rows):
+            lab_key = QLabel(key, self.grp_tips)
+            lab_key.setStyleSheet(
+                f"font-size:11px;font-weight:700;color:{theme.BROWN};")
+            lab_desc = QLabel(desc, self.grp_tips)
+            lab_desc.setStyleSheet(
+                f"font-size:11px;color:{theme.BROWN_MED};")
+            grid.addWidget(lab_key, i, 0, Qt.AlignmentFlag.AlignLeft)
+            grid.addWidget(lab_desc, i, 1, Qt.AlignmentFlag.AlignLeft)
+        gt.addLayout(grid)
+        lay.addWidget(self.grp_tips)
 
         # 状态刷新定时器
         self._status_timer = QTimer(panel)
@@ -277,6 +341,18 @@ class StageWindow(QMainWindow):
         self._status_timer.timeout.connect(self._refresh_state_label)
         self._status_timer.start()
         return panel
+
+    # ---------- 面板分组显隐 ----------
+
+    def set_rotation_on(self, on: bool):
+        """同步「所有宠物轮播」开关状态（App 调用）。"""
+        self._rotation_on = bool(on)
+
+    def apply_panel_items(self, items: dict):
+        """按偏好设置显隐右侧面板各分组。"""
+        self.grp_info.setVisible(bool(items.get("info")))
+        self.grp_actions.setVisible(bool(items.get("actions")))
+        self.grp_tips.setVisible(bool(items.get("tips")))
 
     def _make_action_button(self, text: str, action: str, parent: QWidget):
         from PySide6.QtWidgets import QPushButton
@@ -335,6 +411,19 @@ class StageWindow(QMainWindow):
         self.btn_mode.clicked.connect(
             lambda: self.mode_switch_requested() if self.mode_switch_requested else None)
         tb.addWidget(self.btn_mode)
+
+        # 弹性占位，把设置按钮顶到工具栏最右侧
+        spacer = QWidget(tb)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        tb.addWidget(spacer)
+
+        # 设置按钮（右上角，点击直接弹出设置中心）
+        self.btn_settings = QToolButton(tb)
+        self.btn_settings.setText("设置")
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings.clicked.connect(
+            lambda: self.settings_requested() if self.settings_requested else None)
+        tb.addWidget(self.btn_settings)
 
     def refresh_mode_button(self, mode: str):
         self.btn_mode.setText("切换到悬浮模式" if mode == "software" else "切换到软件模式")
@@ -395,16 +484,43 @@ class StageWindow(QMainWindow):
     # ---------- 交互 ----------
 
     def on_canvas_click(self, pos: QPoint):
-        """点击草地让宠物自动走过去；点击宠物本体挥手打招呼。"""
+        """点击草地让宠物自动走过去；点宠物不同部位触发不同动作。"""
         if self.pet_rect().contains(pos):
+            rect = self.pet_rect()
+            rel_y = pos.y() - rect.top()
+            rel_x = pos.x() - rect.left()
+            h = max(1, rect.height())
             self._target_x = None
-            self._reset_idle()
-            self._play_once("wave", "idle")
+            self._keys.clear()
+            if rel_y < h * 0.40:
+                # 点头部 -> 挥手
+                self._reset_idle()
+                self._play_once("wave", "idle")
+            elif rel_y < h * 0.75:
+                # 点身体 -> 跳跃
+                self._reset_idle()
+                self._hop()
+            else:
+                # 点脚部 -> 朝点击的那一侧走两步
+                direction = 1 if rel_x >= rect.width() // 2 else -1
+                self._take_steps(direction)
             return
         if pos.y() >= self.grass_top():
             self._target_x = max(0, min(pos.x(), self._canvas.width() - 1))
             self._reset_idle()
             self._start_walk_toward(self._target_x)
+
+    def _take_steps(self, direction: int):
+        """走一小段（约 0.7 秒）后停下回待机。"""
+        self._reset_idle()
+        self._start_walk(direction)
+
+        def done():
+            if self._walk_dir == direction:
+                self._walk_dir = 0
+                self._animator.play("idle")
+
+        QTimer.singleShot(700, done)
 
     def on_canvas_double_click(self, pos: QPoint):
         """双击宠物：开心跳一下。"""
@@ -513,7 +629,8 @@ class StageWindow(QMainWindow):
 
         # 水平移动：键盘方向 / 点击目标点，都在草地平面内，越界即被挡住
         if self._walk_dir != 0:
-            step = max(3, round((8 if self._running else 4.5) * self._scale))
+            step = max(3, round((8 if self._running else 4.5) * self._scale
+                                * self._move_speed))
             nx = self._pet_x + self._walk_dir * step
             nx = max(half, min(nx, w - half))
             if nx != self._pet_x:
@@ -551,10 +668,34 @@ class StageWindow(QMainWindow):
 
     # ---------- 菜单 ----------
 
+    def _add_speed_submenu(self, parent_menu: QMenu, title: str, group: str):
+        """在右键菜单中添加一个速度档位子菜单（结构与「缩放大小」相同）。"""
+        sub = parent_menu.addMenu(title)
+        grp = QActionGroup(sub)
+        grp.setExclusive(True)
+        current = self._cur_speeds.get(group, 1.0)
+        for v in PET_SPEED_OPTIONS:
+            a = sub.addAction(f"{int(v * 100)}%")
+            a.setCheckable(True)
+            a.setChecked(abs(v - current) < 1e-6)
+            a.triggered.connect(lambda _c, g=group, val=v:
+                                self.speed_changed(g, val) if self.speed_changed else None)
+            grp.addAction(a)
+
+    def _add_speed_menu(self, parent_menu: QMenu):
+        """速度调节入口：单个「速度设置」菜单，内含待机/眨眼/移动三个子选项。"""
+        speed_menu = parent_menu.addMenu("速度设置")
+        self._add_speed_submenu(speed_menu, "待机速度", "idle")
+        self._add_speed_submenu(speed_menu, "眨眼表情", "blink")
+        self._add_speed_submenu(speed_menu, "移动速度", "move")
+
     def show_context_menu(self, global_pos: QPoint):
         menu = QMenu(self)
         menu.setStyleSheet(theme.MENU_QSS)
-        act_sel = menu.addAction("选择宠物…")
+        act_sel = menu.addAction("选择宠物")
+        act_next = menu.addAction("所有宠物轮播")
+        act_next.setCheckable(True)
+        act_next.setChecked(self._rotation_on)
         act_mode = menu.addAction("切换到悬浮模式")
         menu.addSeparator()
 
@@ -568,6 +709,12 @@ class StageWindow(QMainWindow):
             zoom_group.addAction(a)
             a.triggered.connect(lambda _c, v=s: self.scale_changed(v) if self.scale_changed else None)
 
+        # 速度调节：单个入口，内含待机/眨眼/移动三个子选项
+        self._add_speed_menu(menu)
+
+        act_bubble = menu.addAction("留句话…（头顶小气泡）")
+        act_prefs = menu.addAction("设置…")
+        menu.addSeparator()
         act_reset = menu.addAction("把宠物放回草地中央")
         menu.addSeparator()
         act_close = menu.addAction("收起窗口（最小化到托盘）")
@@ -579,6 +726,15 @@ class StageWindow(QMainWindow):
         elif chosen == act_sel:
             if self.selector_requested:
                 self.selector_requested()
+        elif chosen == act_next:
+            if self.rotation_toggle_requested:
+                self.rotation_toggle_requested(act_next.isChecked())
+        elif chosen == act_bubble:
+            if self.bubble_input_requested:
+                self.bubble_input_requested()
+        elif chosen == act_prefs:
+            if self.settings_requested:
+                self.settings_requested()
         elif chosen == act_reset:
             self.reset_pet_position()
         elif chosen == act_close:

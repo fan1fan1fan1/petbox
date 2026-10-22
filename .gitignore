@@ -19,3 +19,8 @@ desktop.ini
 # IDE
 .vscode/
 .idea/
+.workbuddy/
+
+# 运行期自动生成（首次运行会重新生成）
+src/bgc/presets/
+src/ui/

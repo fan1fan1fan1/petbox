@@ -27,6 +27,9 @@ class SpriteAnimator(QObject):
         self._index = 0
         self._loop = True
         self._speed = 1.0            # 全局速度倍率
+        self._idle_speed = 1.0       # 待机动倍率（idle 站立身体动作）
+        self._blink_speed = 1.0      # 眨眼睛/表情倍率（wait/think/wave/poke）
+        self._move_speed = 1.0       # 移动倍率（walk/run/jump）
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.timeout.connect(self._on_tick)
@@ -41,6 +44,27 @@ class SpriteAnimator(QObject):
         self._speed = max(0.1, min(5.0, float(multiplier)))
         if self._timer.isActive():
             self._restart_timer()
+
+    def set_group_speeds(self, idle: float = 1.0, blink: float = 1.0,
+                         move: float = 1.0):
+        """按动作组分别设置速度倍率，立即对当前播放中的动画生效。"""
+        self._idle_speed = max(0.1, min(5.0, float(idle)))
+        self._blink_speed = max(0.1, min(5.0, float(blink)))
+        self._move_speed = max(0.1, min(5.0, float(move)))
+        if self._timer.isActive():
+            self._restart_timer()
+
+    @property
+    def idle_speed(self) -> float:
+        return self._idle_speed
+
+    @property
+    def blink_speed(self) -> float:
+        return self._blink_speed
+
+    @property
+    def move_speed(self) -> float:
+        return self._move_speed
 
     @property
     def speed(self) -> float:
@@ -79,9 +103,21 @@ class SpriteAnimator(QObject):
         self._timer.stop()
 
     def _restart_timer(self):
-        fps = self._assets.state_fps(self._state) * self._speed
+        fps = self._assets.state_fps(self._state) * self._speed * self._group_multiplier()
         fps = max(1.0, fps)
         self._timer.start(int(1000 / fps))
+
+    def _group_multiplier(self) -> float:
+        """根据当前动画所属动作组返回对应的速度倍率。"""
+        s = self._state
+        if s == "idle":
+            return self._idle_speed
+        if s in ("wait", "think", "wave", "poke"):
+            return self._blink_speed
+        if s in ("walk_left", "walk_right", "run_left", "run_right", "jump"):
+            return self._move_speed
+        # drag / land / fail 为物理被动动作，使用标准速度（无倍率）
+        return 1.0
 
     def _on_tick(self):
         if self._assets is None:

@@ -33,6 +33,7 @@ from PySide6.QtGui import QActionGroup, QCursor, QGuiApplication, QPainter, QPix
 from PySide6.QtWidgets import QMenu, QWidget
 
 from .animator import SpriteAnimator
+from .config import Config, PET_SPEED_OPTIONS
 from .pet_loader import PetAssets
 
 SCALE_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5]
@@ -68,6 +69,10 @@ class FloatingPetWidget(QWidget):
     topmost_changed = Signal(bool)
     reset_position_requested = Signal()
     follow_mouse_changed = Signal(bool)   # 跟随鼠标开关状态变化
+    pet_speed_changed = Signal(str, float)   # 右键菜单改速度：(idle/blink/move, 倍率)
+    settings_requested = Signal()          # 打开设置中心
+    rotation_toggled = Signal(bool)        # 「所有宠物轮播」开关
+    bubble_input_requested = Signal()      # 手动输入短句气泡
 
     def __init__(self, assets: PetAssets, scale: float = 1.0, speed: float = 1.0,
                  always_on_top: bool = True, parent=None):
@@ -99,6 +104,13 @@ class FloatingPetWidget(QWidget):
         self._next_idle_gap = IDLE_WAIT_S  # 下次触发的间隔
         self._idle_actions = []       # 可用的闲置动作池
         self._follow_mouse = False    # 跟随鼠标模式开关
+        self._rotation_on = False     # 「所有宠物轮播」开关（App 同步进来）
+        self._move_speed = 1.0        # 移动速度倍率（行走/奔跑/攀爬/跟随）
+        self._cur_speeds = {"idle": 1.0, "blink": 1.0, "move": 1.0}  # 供菜单打勾
+
+        # 分区点击：记录按下时位于宠物的哪个部位
+        self._press_part = "body"
+        self._press_local_x = 0
 
         self._animator = SpriteAnimator(self)
         self._animator.set_assets(assets)
@@ -147,6 +159,15 @@ class FloatingPetWidget(QWidget):
     def set_speed(self, speed: float):
         self._animator.set_speed(speed)
 
+    def set_pet_speeds(self, speeds: dict):
+        """应用单只宠物的独立速度倍率（待机动/眨眼表情/移动）。"""
+        idle = float(speeds.get("idle", 1.0))
+        blink = float(speeds.get("blink", 1.0))
+        move = float(speeds.get("move", 1.0))
+        self._animator.set_group_speeds(idle=idle, blink=blink, move=move)
+        self._move_speed = max(0.3, min(3.0, move))
+        self._cur_speeds = {"idle": idle, "blink": blink, "move": move}
+
     def set_always_on_top(self, on: bool):
         flag = Qt.WindowType.WindowStaysOnTopHint
         if bool(self.windowFlags() & flag) != bool(on):
@@ -154,6 +175,19 @@ class FloatingPetWidget(QWidget):
             self.setWindowFlag(flag, on)
             if visible:
                 self.show()
+
+    # ---------- 透明度 ----------
+
+    def set_opacity(self, opacity: float):
+        """悬浮宠物不透明度（0.2~1.0），整窗淡入淡出。"""
+        self.setWindowOpacity(max(0.2, min(1.0, float(opacity))))
+
+    # ---------- 气泡锚点 ----------
+
+    def head_anchor_global(self) -> QPoint:
+        """宠物头顶的全局坐标点（气泡尾巴尖对准这里）。"""
+        return QPoint(self.x() + self.width() // 2,
+                      self.y() + int(self.height() * 0.08))
 
     # ---------- 素材 ----------
 
@@ -244,6 +278,16 @@ class FloatingPetWidget(QWidget):
             self._drag_offset = self._press_pos - self.frameGeometry().topLeft()
             self._drag_moved = False
             self._trail = [(time.monotonic(), self._press_pos.x(), self._press_pos.y())]
+            # 分区识别：根据按下位置区分 头部/身体/脚部
+            local = e.position().toPoint()
+            self._press_local_x = local.x()
+            h = max(1, self.height())
+            if local.y() < h * 0.40:
+                self._press_part = "head"
+            elif local.y() < h * 0.75:
+                self._press_part = "body"
+            else:
+                self._press_part = "feet"
             self._state = ST_DRAG
             self._walk_dir = 0
             self._climb_dir = 0
@@ -272,17 +316,9 @@ class FloatingPetWidget(QWidget):
             return
         gp = e.globalPosition().toPoint()
         if not self._drag_moved:
-            # 轻点宠物 -> 挥手打招呼（挥完后若跟随还开着就继续追）
+            # 轻点宠物：按按下的部位区分动作
             self._state = ST_ANIM
-            self._reset_idle()
-            was_follow = self._follow_mouse
-            self._follow_mouse = False   # 临时关掉，挥手结束后再恢复
-            if self._assets.has_state("wave"):
-                self._animator.play("wave", loop=False,
-                                    on_finish=lambda: self._resume_after_action(was_follow))
-            else:
-                self._animator.play("idle")
-                self._resume_after_action(was_follow)
+            self._handle_part_click()
             return
         # 抛掷：由最近轨迹估算初速度
         self._trail.append((time.monotonic(), gp.x(), gp.y()))
@@ -417,7 +453,7 @@ class FloatingPetWidget(QWidget):
                         self._walk_dir = new_dir
                         self._reset_idle()
                         self._refresh_walk_anim()
-                    speed = max(2, round(FOLLOW_SPEED * self._scale))
+                    speed = max(2, round(FOLLOW_SPEED * self._scale * self._move_speed))
                     nx = pos.x() + new_dir * speed
                     nx = max(s.left(), min(nx, s.right() - self.width() + 1))
                     self.move(nx, self._floor_y())
@@ -425,16 +461,18 @@ class FloatingPetWidget(QWidget):
             # ---- 正常键盘行走 / 停靠爬行 ----
             if self._dock_side != 0 and self._climb_dir != 0:
                 # 沿屏幕边缘上下爬
-                speed = max(2, round(3 * self._scale))
+                speed = max(2, round(3 * self._scale * self._move_speed))
                 ny = pos.y() + self._climb_dir * speed
                 ny = max(s.top() + 4, min(ny, s.bottom() - self.height() + 1))
                 self.move(pos.x(), ny)
             elif self._dock_side == 0 and self._walk_dir != 0:
                 # 地面水平走/跑
-                speed = max(2, round((7 if self._running else 4) * self._scale))
+                speed = max(2, round((7 if self._running else 4) * self._scale
+                                     * self._move_speed))
                 nx = pos.x() + self._walk_dir * speed
                 nx = max(s.left(), min(nx, s.right() - self.width() + 1))
                 if nx == pos.x():
+                    # 被屏幕边缘挡住：停下
                     self._set_walk(0)
                     return
                 self.move(nx, self._floor_y())
@@ -564,6 +602,10 @@ class FloatingPetWidget(QWidget):
 
     # ---------- 跟随鼠标 ----------
 
+    def set_rotation_on(self, on: bool):
+        """同步「所有宠物轮播」开关状态（App 调用，仅更新菜单勾选）。"""
+        self._rotation_on = bool(on)
+
     def set_follow_mouse(self, on: bool):
         """开启/关闭跟随鼠标模式（纯状态设置，不发信号，避免递归崩溃）。"""
         on = bool(on)
@@ -615,38 +657,149 @@ class FloatingPetWidget(QWidget):
             self._animator.play("jump", loop=True)
         self._tick.start()
 
+    # ---------- 分区点击动作 ----------
+
+    def _handle_part_click(self):
+        """根据按下部位触发不同动作：头=挥手，身体=跳跃，脚=走路。"""
+        part = self._press_part
+        # 停靠在屏幕边缘时只挥手（边缘上下爬需要键盘）
+        if self._dock_side != 0:
+            part = "head"
+
+        if part == "head":
+            self._reset_idle()
+            was_follow = self._follow_mouse
+            self._follow_mouse = False    # 挥手期间暂停跟随，结束再恢复
+            if self._assets.has_state("wave"):
+                self._animator.play("wave", loop=False,
+                                    on_finish=lambda: self._resume_after_action(was_follow))
+            else:
+                self._animator.play("idle")
+                self._resume_after_action(was_follow)
+        elif part == "body":
+            # 跳跃：跟随状态保持，落地后 _after_land 自动继续追踪
+            self._reset_idle()
+            self._happy_jump()
+        else:
+            # 脚部：朝点击的那一侧走两步
+            direction = 1 if self._press_local_x >= self.width() // 2 else -1
+            self._take_steps(direction, self._follow_mouse)
+
+    def _take_steps(self, direction: int, resume_follow: bool = False):
+        """走一小段路（约 0.7 秒），然后停下；结束后可恢复跟随。"""
+        if self._state != ST_ANIM or self._dock_side != 0:
+            self._resume_after_action(resume_follow)
+            return
+        self._follow_mouse = False
+        self._walk_dir = direction
+        self._reset_idle()
+        self._refresh_walk_anim()
+        self._tick.start()
+
+        def done():
+            if self._walk_dir == direction:
+                self._walk_dir = 0
+                self._tick.stop()
+            self._resume_after_action(resume_follow)
+
+        QTimer.singleShot(700, done)
+
     # ---------- 右键菜单 ----------
+
+    def _add_speed_submenu(self, parent_menu: QMenu, title: str, group: str):
+        """添加一个速度档位子菜单（结构与「缩放大小」相同）。"""
+        sub = parent_menu.addMenu(title)
+        grp = QActionGroup(sub)
+        grp.setExclusive(True)
+        current = self._cur_speeds.get(group, 1.0)
+        for v in PET_SPEED_OPTIONS:
+            a = sub.addAction(f"{int(v * 100)}%")
+            a.setCheckable(True)
+            a.setChecked(abs(v - current) < 1e-6)
+            a.triggered.connect(lambda _c, g=group, val=v:
+                                self.pet_speed_changed.emit(g, val))
+            grp.addAction(a)
+
+    def _add_speed_menu(self, parent_menu: QMenu):
+        """速度调节入口：单个「速度设置」菜单，内含待机/眨眼/移动三个子选项。"""
+        speed_menu = parent_menu.addMenu("速度设置")
+        self._add_speed_submenu(speed_menu, "待机速度", "idle")
+        self._add_speed_submenu(speed_menu, "眨眼表情", "blink")
+        self._add_speed_submenu(speed_menu, "移动速度", "move")
 
     def _show_menu(self, global_pos: QPoint):
         menu = QMenu(self)
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
-        act_sel = menu.addAction("选择宠物…")
-        act_mode = menu.addAction("切换到软件模式")
-        menu.addSeparator()
+        items = Config().get_menu_items()
+        added_any = False
+        def _sep():
+            nonlocal added_any
+            if added_any:
+                menu.addSeparator()
+            added_any = False
 
-        zoom_menu = menu.addMenu("缩放大小")
-        zoom_group = QActionGroup(zoom_menu)
-        zoom_group.setExclusive(True)
-        for s in SCALE_OPTIONS:
-            a = zoom_menu.addAction(f"{int(s * 100)}%")
-            a.setCheckable(True)
-            a.setChecked(abs(s - self._scale) < 1e-6)
-            a.triggered.connect(lambda _c, v=s: self.scale_changed.emit(v))
-            zoom_group.addAction(a)
+        act_sel = act_next = act_mode = None
+        if items.get("select"):
+            act_sel = menu.addAction("选择宠物")
+            added_any = True
+        if items.get("rotation"):
+            act_next = menu.addAction("所有宠物轮播")
+            act_next.setCheckable(True)
+            act_next.setChecked(self._rotation_on)
+            added_any = True
+        if items.get("mode_switch"):
+            act_mode = menu.addAction("切换到软件模式")
+            added_any = True
+        _sep()
 
-        act_top = menu.addAction("窗口置顶")
-        act_top.setCheckable(True)
-        act_top.setChecked(bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+        if items.get("zoom"):
+            zoom_menu = menu.addMenu("缩放大小")
+            zoom_group = QActionGroup(zoom_menu)
+            zoom_group.setExclusive(True)
+            for s in SCALE_OPTIONS:
+                a = zoom_menu.addAction(f"{int(s * 100)}%")
+                a.setCheckable(True)
+                a.setChecked(abs(s - self._scale) < 1e-6)
+                a.triggered.connect(lambda _c, v=s: self.scale_changed.emit(v))
+                zoom_group.addAction(a)
+            added_any = True
 
-        act_follow = menu.addAction("跟随鼠标")
-        act_follow.setCheckable(True)
-        act_follow.setChecked(self._follow_mouse)
-        menu.addSeparator()
+        if items.get("speed"):
+            self._add_speed_menu(menu)
+            added_any = True
 
-        act_reset = menu.addAction("重置位置")
-        act_hide = menu.addAction("隐藏宠物")
-        menu.addSeparator()
+        act_top = act_follow = None
+        if items.get("topmost"):
+            act_top = menu.addAction("窗口置顶")
+            act_top.setCheckable(True)
+            act_top.setChecked(bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+            added_any = True
+        if items.get("follow"):
+            act_follow = menu.addAction("跟随鼠标")
+            act_follow.setCheckable(True)
+            act_follow.setChecked(self._follow_mouse)
+            added_any = True
+        _sep()
+
+        act_bubble = None
+        if items.get("bubble"):
+            act_bubble = menu.addAction("留句话…（头顶小气泡）")
+            added_any = True
+
+        act_prefs = menu.addAction("设置")
+        added_any = True
+        _sep()
+
+        act_reset = act_hide = None
+        if items.get("reset"):
+            act_reset = menu.addAction("重置位置")
+            added_any = True
+        if items.get("hide"):
+            act_hide = menu.addAction("隐藏宠物")
+            added_any = True
+        _sep()
+
         act_quit = menu.addAction("退出 PetBox")
 
         chosen = menu.exec(global_pos)
@@ -656,6 +809,12 @@ class FloatingPetWidget(QWidget):
             self.mode_switch_requested.emit()
         elif chosen == act_sel:
             self.selector_requested.emit()
+        elif chosen == act_next:
+            self.rotation_toggled.emit(act_next.isChecked())
+        elif chosen == act_bubble:
+            self.bubble_input_requested.emit()
+        elif chosen == act_prefs:
+            self.settings_requested.emit()
         elif chosen == act_top:
             self.topmost_changed.emit(not bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
         elif chosen == act_follow:

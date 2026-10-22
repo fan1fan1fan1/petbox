@@ -12,15 +12,20 @@ import ctypes.wintypes
 import sys
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, Qt, QTimer
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QMenu, QMessageBox, QSystemTrayIcon)
+from PySide6.QtGui import QIcon, QKeySequence, QPalette, QColor, QShortcut
+from PySide6.QtWidgets import (QApplication, QInputDialog, QMenu, QMessageBox,
+                               QSystemTrayIcon)
 
+from . import backgrounds
+from .bubble import PixelBubble
 from .config import APP_NAME, BG_PATH, CONFIG_PATH, ICON_PATH, Config
 from .floating_pet import FloatingPetWidget
 from .pet_loader import PetAssets, list_pets
 from .selector import PetSelector
+from .settings_dialog import SettingsCenterDialog
 from .stage_window import StageWindow
 from . import theme
+from . import ui_assets
 
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
@@ -63,9 +68,27 @@ class PetBoxApp(QApplication):
             font = QFont("Microsoft YaHei", 10)
         self.setFont(font)
         # 全局菜单统一使用图标同款奶油/棕/薄荷绿画风
-        self.setStyleSheet(theme.MENU_QSS)
+        # DIALOG_QSS 修复深色系统下弹窗文字看不见的问题
+        self.setStyleSheet(theme.MENU_QSS + theme.DIALOG_QSS)
+        # 浅色调色板兜底：没有专门写样式的控件（弹窗等）文字也保持深色可读
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.WindowText, QColor(theme.BROWN))
+        pal.setColor(QPalette.ColorRole.Window, QColor(theme.CREAM_LIGHT))
+        pal.setColor(QPalette.ColorRole.Base, QColor(theme.CREAM_LIGHT))
+        pal.setColor(QPalette.ColorRole.Text, QColor(theme.BROWN))
+        pal.setColor(QPalette.ColorRole.Button, QColor(theme.CREAM))
+        pal.setColor(QPalette.ColorRole.ButtonText, QColor(theme.BROWN))
+        pal.setColor(QPalette.ColorRole.Highlight, QColor(theme.MINT))
+        pal.setColor(QPalette.ColorRole.HighlightedText, QColor(theme.BROWN))
+        pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(theme.CREAM_LIGHT))
+        pal.setColor(QPalette.ColorRole.ToolTipText, QColor(theme.BROWN))
+        self.setPalette(pal)
 
         self.config = Config()
+        # 首次运行自动生成内置像素背景（幂等，不联网）
+        backgrounds.ensure_presets()
+        # 生成复选框黑描边/对勾小图标（供 QSS 使用）
+        ui_assets.ensure_ui_assets()
         self.pets: list[PetAssets] = []
         self.broken: list[tuple[str, str]] = []
         self.assets: PetAssets | None = None
@@ -73,6 +96,15 @@ class PetBoxApp(QApplication):
         self.stage: StageWindow | None = None
         self.selector: PetSelector | None = None
         self._quitting = False
+
+        # 共享气泡 + 定时轮换 / 时间气泡调度器
+        self.bubble = PixelBubble()
+        self._rotation_timer = QTimer(self)
+        self._rotation_timer.setSingleShot(True)
+        self._rotation_timer.timeout.connect(self._on_rotation_fire)
+        self._time_bubble_timer = QTimer(self)
+        self._time_bubble_timer.setSingleShot(True)
+        self._time_bubble_timer.timeout.connect(self._on_time_bubble_fire)
 
         # ---- 扫描宠物素材 ----
         self.pets, self.broken = list_pets()
@@ -106,6 +138,7 @@ class PetBoxApp(QApplication):
             scale=self.config.get("scale"),
             speed=1.0,
             always_on_top=self.config.get("always_on_top"))
+        self.floating.set_pet_speeds(self.config.get_pet_speeds(self.assets.pet_id))
         self.floating.mode_switch_requested.connect(lambda: self.switch_mode())
         self.floating.selector_requested.connect(self.show_selector)
         self.floating.hide_requested.connect(self.hide_floating)
@@ -113,13 +146,24 @@ class PetBoxApp(QApplication):
         self.floating.scale_changed.connect(self.set_scale)
         self.floating.topmost_changed.connect(self.set_always_on_top)
         self.floating.follow_mouse_changed.connect(self.set_follow_mouse)
+        self.floating.pet_speed_changed.connect(self.set_pet_speed)
+        self.floating.settings_requested.connect(self.show_settings)
+        self.floating.rotation_toggled.connect(self.toggle_rotation)
+        self.floating.bubble_input_requested.connect(self.ask_custom_bubble)
         self.floating.reset_position_requested.connect(
             lambda: self.floating.reset_position())
+        # 透明度偏好恢复
+        self.floating.set_opacity(self.config.get("opacity"))
+        self.floating.set_rotation_on(self.config.get("rotation_enabled"))
+
         start_pos = None
         if isinstance(pos, list) and len(pos) == 2:
             start_pos = QPoint(int(pos[0]), int(pos[1]))
+        # 位置记忆：无论当前以哪种模式启动，先把窗口放到上次的位置
+        if start_pos is not None:
+            self.floating.move_clamped(start_pos)
         if self.config.get("mode") == "floating":
-            self.floating.show_at(start_pos)
+            self.floating.show_at(None)
         else:
             self.floating.hide()
         # 从配置恢复跟随鼠标设置
@@ -156,21 +200,34 @@ class PetBoxApp(QApplication):
                 f"以下宠物素材存在问题，已被跳过：\n\n{lines}\n\n"
                 f"其他宠物不受影响。配置文件位置：{CONFIG_PATH}")
 
+        # ---- 按配置启动定时轮换 / 时间气泡 ----
+        self._reschedule_rotation()
+        self._reschedule_time_bubble()
+
     # ---------- 软件模式窗口 ----------
 
     def _build_stage(self):
         geo = self.config.get("stage_geo")
+        bg = backgrounds.resolve_path(self.config.get("bg_source"))
         self.stage = StageWindow(
             self.assets,
-            BG_PATH,
+            bg,
             scale=self.config.get("scale"),
             speed=1.0)
+        self.stage.set_pet_speeds(self.config.get_pet_speeds(self.assets.pet_id))
         if isinstance(geo, list) and len(geo) == 4:
             self.stage.setGeometry(int(geo[0]), int(geo[1]), int(geo[2]), int(geo[3]))
         self.stage.mode_switch_requested = lambda: self.switch_mode()
         self.stage.selector_requested = self.show_selector
         self.stage.scale_changed = self.set_scale
+        self.stage.speed_changed = self.set_pet_speed
         self.stage.close_to_tray_requested = self.hide_stage
+        self.stage.settings_requested = self.show_settings
+        self.stage.rotation_toggle_requested = self.toggle_rotation
+        self.stage.bubble_input_requested = self.ask_custom_bubble
+        # 面板各分组显隐 + 轮播开关初始状态
+        self.stage.apply_panel_items(self.config.get_panel_items())
+        self.stage.set_rotation_on(self.config.get("rotation_enabled"))
         if self.config.get("mode") == "software":
             self.stage.show()
 
@@ -193,12 +250,125 @@ class PetBoxApp(QApplication):
         self.assets = new_assets
         if self.floating is not None:
             self.floating.reload_assets(new_assets)
+            self.floating.set_pet_speeds(self.config.get_pet_speeds(pet_id))
         if self.stage is not None:
             self.stage.reload_assets(new_assets)
+            self.stage.set_pet_speeds(self.config.get_pet_speeds(pet_id))
         # 旧素材释放：必须在窗口换用新素材之后
         if old is not None:
             old.cleanup()
         self.config.set("pet_id", pet_id)
+
+    def apply_pet_speeds(self):
+        """把当前宠物的速度配置重新应用到悬浮/软件窗口（速度设置保存后调用）。"""
+        if self.assets is None:
+            return
+        speeds = self.config.get_pet_speeds(self.assets.pet_id)
+        if self.floating is not None:
+            self.floating.set_pet_speeds(speeds)
+        if self.stage is not None:
+            self.stage.set_pet_speeds(speeds)
+
+    def set_pet_speed(self, group: str, value: float):
+        """右键菜单修改某一组速度：持久化并立即应用到两个窗口。"""
+        if self.assets is None:
+            return
+        self.config.set_pet_speed(self.assets.pet_id, group, value)
+        self.apply_pet_speeds()
+
+    # ---------- 设置中心 ----------
+
+    def show_settings(self):
+        """点设置后直接弹设置中心（偏好设置/帮助文档/关于 三页签）。"""
+        # 菜单动作里不能立刻开模态框：右键/托盘菜单尚未完全关闭，
+        # 残留事件会让对话框一闪而过。推迟到下一轮事件循环再打开。
+        owner = self.stage if (self.stage and self.stage.isVisible()) else self.floating
+        QTimer.singleShot(0, lambda: self._open_settings_center(owner, 0))
+
+    def _open_settings_center(self, owner, tab: int):
+        dlg = SettingsCenterDialog(self.config, owner, tab)
+        if dlg.exec():
+            self._apply_settings()
+
+    def _apply_settings(self):
+        cfg = self.config
+        # 软件模式背景
+        if self.stage is not None:
+            self.stage.set_background_path(
+                backgrounds.resolve_path(cfg.get("bg_source")))
+            # 面板各分组显隐
+            self.stage.apply_panel_items(cfg.get_panel_items())
+        # 悬浮透明度
+        if self.floating is not None:
+            self.floating.set_opacity(cfg.get("opacity"))
+        # 时间气泡 / 定时轮换调度
+        self._reschedule_time_bubble()
+        self._reschedule_rotation()
+
+    # ---------- 宠物轮换 ----------
+
+    def next_pet(self):
+        """循环切换到下一只宠物（手动按钮/菜单/定时共用）。"""
+        if len(self.pets) < 2:
+            return
+        cur = self.assets.pet_id if self.assets else ""
+        idx = next((i for i, p in enumerate(self.pets) if p.pet_id == cur), 0)
+        nxt = self.pets[(idx + 1) % len(self.pets)]
+        self.switch_pet(nxt.pet_id)
+        # 手动切换后，若定时轮换开着，间隔从现在重新计算
+        self._reschedule_rotation()
+
+    def _reschedule_rotation(self):
+        self._rotation_timer.stop()
+        if self.config.get("rotation_enabled") and len(self.pets) >= 2:
+            mins = max(1, int(self.config.get("rotation_minutes")))
+            self._rotation_timer.start(mins * 60 * 1000)
+
+    def _on_rotation_fire(self):
+        self.next_pet()
+
+    # ---------- 气泡（时间 / 短句）----------
+
+    def _current_anchor(self) -> QPoint | None:
+        """当前可见宠物的头顶锚点（优先悬浮模式）。"""
+        if self.floating is not None and self.floating.isVisible():
+            return self.floating.head_anchor_global()
+        if self.stage is not None and self.stage.isVisible():
+            return self.stage.head_anchor_global()
+        return None
+
+    def ask_custom_bubble(self):
+        """手动输入短句，在宠物头顶弹出气泡，几秒后自动消失。"""
+        owner = self.stage if (self.stage and self.stage.isVisible()) else self.floating
+        # 同样推迟到菜单完全关闭后再弹输入框
+        QTimer.singleShot(0, lambda: self._open_bubble_input(owner))
+
+    def _open_bubble_input(self, owner):
+        text, ok = QInputDialog.getText(owner, "留句话",
+                                        "写下短句（最多 30 字）：")
+        text = text.strip()
+        if not (ok and text):
+            return
+        anchor = self._current_anchor()
+        if anchor is None:
+            return
+        duration = min(10.0, 3.0 + len(text) * 0.3)
+        self.bubble.show_text(anchor, text, duration)
+
+    def _reschedule_time_bubble(self):
+        """随机安排下一次时间气泡（8~15 分钟后，符合"偶尔"）。"""
+        import random
+        self._time_bubble_timer.stop()
+        if self.config.get("bubble_time_enabled"):
+            self._time_bubble_timer.start(random.randint(8, 15) * 60 * 1000)
+
+    def _on_time_bubble_fire(self):
+        import datetime
+        anchor = self._current_anchor()
+        if anchor is not None:
+            now = datetime.datetime.now().strftime("%H:%M")
+            self.bubble.show_text(anchor, f"现在 {now}", 4.0)
+        self._reschedule_time_bubble()
 
     # ---------- 缩放（全局共用，悬浮/软件同一数值）----------
 
@@ -215,9 +385,20 @@ class PetBoxApp(QApplication):
             self.floating.set_always_on_top(on)
 
     def set_follow_mouse(self, on: bool):
-        self.config.set("follow_mouse", bool(on))
+        on = bool(on)
+        self.config.set("follow_mouse", on)
         if self.floating is not None:
             self.floating.set_follow_mouse(on)
+
+    def toggle_rotation(self, on: bool):
+        """「所有宠物轮播」开关：再点一次即取消。同步到两侧右键菜单。"""
+        on = bool(on)
+        self.config.set("rotation_enabled", on)
+        self._reschedule_rotation()
+        if self.floating is not None:
+            self.floating.set_rotation_on(on)
+        if self.stage is not None:
+            self.stage.set_rotation_on(on)
 
     # ---------- 模式切换 ----------
 
@@ -260,6 +441,7 @@ class PetBoxApp(QApplication):
             infos = [{"id": p.pet_id, "display_name": p.display_name, "folder": p.folder}
                      for p in self.pets]
             self.selector = PetSelector(infos)
+        self.selector.apply_favorite_order()
         self.selector.set_selected(self.assets.pet_id if self.assets else None)
         self.selector.show()
         self.selector.raise_()
@@ -296,13 +478,37 @@ class PetBoxApp(QApplication):
         self.tray_menu = QMenu()
         menu = self.tray_menu
 
-        act_show = menu.addAction("显示 / 隐藏宠物")
+        act_show = menu.addAction("显示 / 隐藏悬浮宠物")
         act_show.triggered.connect(self.toggle_floating_visible)
-        act_sel = menu.addAction("选择宠物…")
+
+        # 直接切换宠物：列出全部宠物名字，点名字立即切换
+        pet_menu = menu.addMenu("切换宠物")
+        from PySide6.QtGui import QActionGroup
+        pet_group = QActionGroup(pet_menu)
+        pet_group.setExclusive(True)
+        cur_id = self.assets.pet_id if self.assets else ""
+        # 星标宠物排前面，和选择界面顺序一致
+        favs = self.config.favorites()
+        ordered = sorted(self.pets,
+                         key=lambda p: 0 if p.pet_id in favs else 1)
+        for p in ordered:
+            a = pet_menu.addAction(
+                ("★ " if p.pet_id in favs else "  ") + p.display_name)
+            a.setCheckable(True)
+            a.setChecked(p.pet_id == cur_id)
+            a.triggered.connect(lambda _c, pid=p.pet_id: self.switch_pet(pid))
+            pet_group.addAction(a)
+
+        act_next = menu.addAction("所有宠物轮播")
+        act_next.setCheckable(True)
+        act_next.setChecked(bool(self.config.get("rotation_enabled")))
+        act_next.triggered.connect(lambda on: self.toggle_rotation(on))
+        act_sel = menu.addAction("选择宠物…（可视化界面）")
         act_sel.triggered.connect(self.show_selector)
+        menu.addSeparator()
+
         act_mode = menu.addAction("切换模式（Ctrl+Alt+P）")
         act_mode.triggered.connect(self.toggle_mode)
-        menu.addSeparator()
         act_top = menu.addAction("悬浮窗口置顶")
         act_top.setCheckable(True)
         act_top.setChecked(bool(self.config.get("always_on_top")))
@@ -311,6 +517,10 @@ class PetBoxApp(QApplication):
         act_follow.setCheckable(True)
         act_follow.setChecked(bool(self.config.get("follow_mouse")))
         act_follow.triggered.connect(lambda on: self.set_follow_mouse(on))
+        menu.addSeparator()
+
+        act_prefs = menu.addAction("设置…")
+        act_prefs.triggered.connect(self.show_settings)
         menu.addSeparator()
         act_quit = menu.addAction("退出 PetBox")
         act_quit.triggered.connect(self.quit_all)

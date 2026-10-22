@@ -42,6 +42,42 @@ QMenu::indicator {{
 }}
 """
 
+# 全局弹窗（QMessageBox / QInputDialog）样式
+# 系统深色模式下 Qt 默认文字为白色，会把弹窗文字"藏"进奶油底色里，必须显式上色
+DIALOG_QSS = f"""
+QMessageBox, QInputDialog {{
+    background:{CREAM_LIGHT};
+    color:{BROWN};
+}}
+QMessageBox QLabel, QInputDialog QLabel {{
+    color:{BROWN};
+    font-size:13px;
+    background:transparent;
+}}
+QMessageBox QPushButton, QInputDialog QPushButton {{
+    background:{CREAM};
+    color:{BROWN};
+    border:2px solid {BROWN};
+    border-radius:8px;
+    padding:6px 18px;
+    font-size:13px;
+    font-weight:600;
+    min-width:72px;
+}}
+QMessageBox QPushButton:hover, QInputDialog QPushButton:hover {{
+    background:{MINT};
+}}
+QInputDialog QLineEdit {{
+    background:{CREAM};
+    color:{BROWN};
+    border:2px solid {BROWN};
+    border-radius:8px;
+    padding:5px 8px;
+    font-size:13px;
+    selection-background-color:{MINT};
+}}
+"""
+
 # 软件模式工具栏
 TOOLBAR_QSS = f"""
 QToolBar {{
@@ -132,3 +168,40 @@ QScrollBar::handle:vertical {{
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}
 """
+
+
+def checkbox_qss() -> str:
+    """复选框指示框样式：黑色粗描边方框 + 粗黑对勾（图标由 ui_assets 生成）。
+
+    注意：这里只写 ::indicator 子控件规则，不写 QCheckBox{} 基础规则。
+    经验证，当样式从父窗口级联下来时，QCheckBox{} 基础规则会触发 Qt 的
+    一个解析怪癖，导致 indicator 的 image 不生效（退化成细框）。
+    文字颜色/字号由继承的字体与调色板处理。
+    """
+    from .ui_assets import BOX_PATH, CHECK_PATH
+    # 必须使用不带 scheme 的原始绝对路径（正斜杠）。
+    # 经验证，file:/// URI 写法在本机 QSS 中完全加载不到图片。
+    box_p = BOX_PATH.replace("\\", "/")
+    check_p = CHECK_PATH.replace("\\", "/")
+    return f"""
+QCheckBox {{
+    color:{BROWN};
+}}
+QCheckBox::indicator {{
+    width:16px; height:16px;
+    image:url({box_p});
+}}
+QCheckBox::indicator:checked {{
+    image:url({check_p});
+}}
+"""
+
+
+def style_checkbox(chk):
+    """把复选框指示框样式直接设在复选框自身。
+
+    必须直接设在自身：经验证，当 ::indicator 的 image 规则只通过父窗口
+    级联生效时，:checked 的换图规则不生效（border 等其它属性正常），
+    直接设在控件自身则一切正常。
+    """
+    chk.setStyleSheet(checkbox_qss())
