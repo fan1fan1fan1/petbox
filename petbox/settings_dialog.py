@@ -345,7 +345,7 @@ def _help_html() -> str:
     <h2 style="{h2}">一、基本操作</h2>
 
     <h3 style="{h3}">键盘控制</h3>
-    <ul style="margin:4px 0 4px 18px;">
+    <ul style="list-style:none;margin:4px 0 4px 2px;padding-left:0;">
       <li><b>A / D</b> 或 <b>← / →</b>：让宠物左右走动</li>
       <li><b>Shift + 方向键</b>：按住快跑（比普通行走更快）</li>
       <li><b>W / ↑</b>：跳跃</li>
@@ -354,7 +354,7 @@ def _help_html() -> str:
     </ul>
 
     <h3 style="{h3}">鼠标操作（点击不同部位有不同动作）</h3>
-    <ul style="margin:4px 0 4px 18px;">
+    <ul style="list-style:none;margin:4px 0 4px 2px;padding-left:0;">
       <li><b>单击宠物头部</b>：挥手打招呼</li>
       <li><b>单击宠物身体</b>：开心跳一下</li>
       <li><b>单击宠物脚部</b>：朝点击的一侧走两步</li>
@@ -365,7 +365,7 @@ def _help_html() -> str:
     </ul>
 
     <h3 style="{h3}">其他实用功能</h3>
-    <ul style="margin:4px 0 4px 18px;">
+    <ul style="list-style:none;margin:4px 0 4px 2px;padding-left:0;">
       <li><b>设置中心</b>：更换软件模式背景（内置像素背景或导入本地图片）、
           调悬浮宠物透明度、定时时间气泡、定时轮换宠物、控制面板显示项</li>
       <li><b>留句话…</b>：在宠物头顶弹出像素小气泡，几秒后自动消失，可当随手备忘</li>
